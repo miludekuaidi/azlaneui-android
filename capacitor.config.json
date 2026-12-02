@@ -1,6 +1,6 @@
 {
   "appId": "com.azlaneui.zashboard",
-  "appName": "azlaneui-Z",
+  "appName": "zashboard",
   "webDir": "dist",
   "server": {
     "androidScheme": "http"
