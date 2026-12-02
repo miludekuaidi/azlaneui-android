@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     name: Build APK zash
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latestapk
     steps:
       # -------------------- Checkout & Dependencies --------------------
       - name: Checkout source
