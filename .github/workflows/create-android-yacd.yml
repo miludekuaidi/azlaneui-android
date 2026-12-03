@@ -1,79 +1,543 @@
 name: Build Android yacd
-run-name: Creating Production Ready Android App 🚀 Y
+
+run-name: Build Yacd-meta Android APK
+
 on:
   workflow_dispatch:
+  schedule:
+    # UTC 00:37 和 12:37
+    # 北京时间 08:37 和 20:37
+    - cron: "37 */12 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-android-yacd
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build APK yacd
+  check-upstream:
+    name: Check Yacd-meta upstream version
     runs-on: ubuntu-latest
+
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_version: ${{ steps.check.outputs.upstream_version }}
+      upstream_key: ${{ steps.check.outputs.upstream_key }}
+      pages_sha: ${{ steps.check.outputs.pages_sha }}
+
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v3
+      - name: Check upstream updates
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          import urllib.error
+
+          token = os.environ["GH_TOKEN"]
+          upstream = "MetaCubeX/Yacd-meta"
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          def api(path, allow_missing=False):
+              request = urllib.request.Request(
+                  f"https://api.github.com/{path}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "yacd-android-builder",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if allow_missing and error.code == 404:
+                      return None
+                  raise
+
+          pages = api(f"repos/{upstream}/commits/gh-pages")
+          pages_sha = pages["sha"]
+
+          release = api(
+              f"repos/{upstream}/releases/latest",
+              allow_missing=True,
+          )
+
+          if release:
+              version = release["tag_name"]
+              upstream_key = f"release:{version}"
+              print(f"检查模式：Release，版本 {version}")
+          else:
+              version = f"gh-pages-{pages_sha[:12]}"
+              upstream_key = f"commit:{pages_sha}"
+              print("上游没有正式 Release，按 gh-pages 提交检查更新")
+
+          local_release = api(
+              f"repos/{repository}/releases/tags/latest-yacd",
+              allow_missing=True,
+          )
+
+          current_key = ""
+          if local_release:
+              for line in (local_release.get("body") or "").splitlines():
+                  if line.startswith("UPSTREAM_KEY: "):
+                      current_key = line.removeprefix("UPSTREAM_KEY: ").strip()
+                      break
+
+          force = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          should_build = force or upstream_key != current_key
+
+          print(f"上游标记：{upstream_key}")
+          print(f"已构建标记：{current_key or '无'}")
+          print(f"网页提交：{pages_sha}")
+          print(f"是否构建：{should_build}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"should_build={str(should_build).lower()}\n")
+              output.write(f"upstream_version={version}\n")
+              output.write(f"upstream_key={upstream_key}\n")
+              output.write(f"pages_sha={pages_sha}\n")
+          PY
+
+  build:
+    name: Build ARM64 APK
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      UPSTREAM_VERSION: ${{ needs.check-upstream.outputs.upstream_version }}
+      PAGES_SHA: ${{ needs.check-upstream.outputs.pages_sha }}
+
+    steps:
+      - name: Checkout yacd branch
+        uses: actions/checkout@v4
         with:
           ref: yacd
 
-      - name: Install HUB
-        run: sudo apt-get update && sudo apt-get install -y hub zipalign apksigner
-
-      - name: download gh pages
+      - name: Install utilities
+        shell: bash
         run: |
-          wget https://github.com/MetaCubeX/Yacd-meta/archive/refs/heads/gh-pages.zip
-          unzip gh-pages.zip
+          set -euo pipefail
 
-      - name: Setup java
-        uses: actions/setup-java@v3
-        with:
-          distribution: "zulu"
-          java-version: "17"
+          sudo apt-get update
+          sudo apt-get install -y curl unzip openssl file
+
+      - name: Verify icon source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          icon="resources/icon.png"
+
+          if [ ! -f "$icon" ]; then
+            echo "::error::yacd 分支中找不到 resources/icon.png"
+            exit 1
+          fi
+
+          if ! file --mime-type "$icon" | grep -q "image/png"; then
+            echo "::error::resources/icon.png 不是有效的 PNG 文件"
+            file "$icon"
+            exit 1
+          fi
+
+          file "$icon"
+
+      - name: Download Yacd-meta web assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/yacd-pages.zip"
+          extract_dir="$RUNNER_TEMP/yacd-pages"
+
+          # 下载检查阶段确定的提交，避免下载期间分支更新导致不一致。
+          curl -fL --retry 3 \
+            "https://github.com/MetaCubeX/Yacd-meta/archive/$PAGES_SHA.zip" \
+            -o "$archive"
+
+          mkdir -p "$extract_dir"
+          unzip -q "$archive" -d "$extract_dir"
+
+          source_dir="$(
+            find "$extract_dir" \
+              -mindepth 1 \
+              -maxdepth 1 \
+              -type d \
+              | head -n 1
+          )"
+
+          if [ -z "$source_dir" ]; then
+            echo "::error::压缩包中没有网页目录"
+            exit 1
+          fi
+
+          if [ -f "$source_dir/dist/index.html" ]; then
+            source_dir="$source_dir/dist"
+          fi
+
+          if [ ! -f "$source_dir/index.html" ]; then
+            echo "::error::下载的网页资源中找不到 index.html"
+            exit 1
+          fi
+
+          rm -rf www
+          mkdir -p www
+          cp -a "$source_dir/." www/
+
+          test -f www/index.html
+
+      - name: Configure Capacitor web directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("capacitor.config.json")
+          if not path.exists():
+              raise RuntimeError(
+                  "需要仓库根目录有 capacitor.config.json；"
+                  "如果当前使用 TypeScript 配置，请先转换为 JSON 配置"
+              )
+
+          config = json.loads(path.read_text())
+          config["webDir"] = "www"
+
+          # 保留原有 appId、appName 和其他设置。
+          path.write_text(
+              json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+          )
+
+          print("webDir 已设置为 www")
+          print("appId:", config.get("appId"))
+          print("appName:", config.get("appName"))
+          PY
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: 19.x
+          node-version: "22"
 
-      - name: install dependencies
-        run: npm ci	
-
-      - name: Add android folder if not present
-        run: if [ ! -d "./android" ]; then npx cap add android; fi
-
-      - name: Capacitor update
-        run: npx cap update
-
-      - name: Capacitor copy
-        run: npx cap copy
-      
-      # TODO: Check for folder structure in README for generating splash screen 
-      - name: Generate icons and splash screen to android folder 
-        run:  if [ -d "./resources" ]; then npm install @capacitor/assets --save-dev && npx capacitor-assets generate --android; fi
-
-      - name: AndroidManifestModify
-        run: rm android/app/src/main/AndroidManifest.xml && cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-
-      - name: Build app
-        run: cd android && ./gradlew assembleRelease
-
-      - name: Extract Android signing key from env
-        run: |
-          echo "${{ secrets.RELEASE_KEYSTORE }}" > android/release.jks.base64
-          base64 -d android/release.jks.base64 > android/release.decrypted.jks
-
-      - name: Sign dev build
-        run: |
-          zipalign 4 ./android/app/build/outputs/apk/release/app-release-unsigned.apk ./android/app/build/outputs/apk/release/app-release-unsigned-aligned.apk 
-          apksigner sign --ks android/release.decrypted.jks \
-          --ks-key-alias release \
-          --ks-pass pass:${{ secrets.RELEASE_KEYSTORE_PASSWORD }} \
-          --out ./android/app/build/outputs/apk/release/app-release-signed.apk \
-          ./android/app/build/outputs/apk/release/app-release-unsigned-aligned.apk
-
-      - name: Set Tag
-        id: current-datetime
-        run: echo "CURRENT_DATETIME=$(date +'%Y-%m-%d-%H_%M_%S%z')" >> "$GITHUB_OUTPUT"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
-          name: build-output
-          path: ./android/app/build/outputs/
+          distribution: zulu
+          java-version: "17"
+
+      - name: Locate Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$sdk_root" ]; then
+            echo "::error::找不到 Android SDK：$sdk_root"
+            exit 1
+          fi
+
+          sdkmanager_path="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$sdkmanager_path" ]; then
+            sdkmanager_path="$(
+              find "$sdk_root/cmdline-tools" \
+                -type f \
+                -name sdkmanager \
+                | sort -V \
+                | tail -n 1
+            )"
+          fi
+
+          if [ -z "$sdkmanager_path" ] || [ ! -x "$sdkmanager_path" ]; then
+            echo "::error::找不到 sdkmanager"
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_HOME=$sdk_root"
+            echo "ANDROID_SDK_ROOT=$sdk_root"
+            echo "ANDROID_SDK_MANAGER=$sdkmanager_path"
+          } >> "$GITHUB_ENV"
+
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | "$ANDROID_SDK_MANAGER" --licenses >/dev/null || true
+
+          "$ANDROID_SDK_MANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Install Node dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Create Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 每次从 Capacitor 模板重新创建 Android 项目。
+          rm -rf android
+          npx cap add android
+
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
+            > android/local.properties
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Verify copied web assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f android/app/src/main/assets/public/index.html ]; then
+            echo "::error::网页资源未正确复制到 Android 项目"
+            exit 1
+          fi
+
+      - name: Generate Android icons
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          npm install \
+            --no-save \
+            --no-package-lock \
+            @capacitor/assets@3
+
+          npx capacitor-assets generate --android
+
+          echo "生成的 Android 图标资源："
+
+          find android/app/src/main/res \
+            -type f \
+            -name '*launcher*' \
+            -print
+
+      - name: Configure Android manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          manifest="android/app/src/main/AndroidManifest.xml"
+
+          if [ -f AndroidManifest.xml ]; then
+            cp AndroidManifest.xml "$manifest"
+          fi
+
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          namespace = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", namespace)
+
+          path = "android/app/src/main/AndroidManifest.xml"
+          tree = ET.parse(path)
+          root = tree.getroot()
+          app = root.find("application")
+
+          if app is None:
+              raise RuntimeError("Manifest 缺少 application 节点")
+
+          app.set(f"{{{namespace}}}icon", "@mipmap/ic_launcher")
+          app.set(f"{{{namespace}}}roundIcon", "@mipmap/ic_launcher_round")
+          app.set(f"{{{namespace}}}usesCleartextTraffic", "true")
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PY
+
+      - name: Configure version and ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f android/app/build.gradle
+
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              defaultConfig {
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER"))
+                  versionName System.getenv("UPSTREAM_VERSION")
+
+                  ndk {
+                      abiFilters.clear()
+                      abiFilters.add("arm64-v8a")
+                  }
+              }
+          }
+          GRADLE
+
+          echo "versionName：$UPSTREAM_VERSION"
+          echo "versionCode：$GITHUB_RUN_NUMBER"
+
+      - name: Prepare persistent signing key
+        env:
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ "${#APK_SIGNING_PASSWORD}" -lt 32 ]; then
+            echo "::error::请设置至少 32 个字符的 APK_SIGNING_PASSWORD Secret"
+            exit 1
+          fi
+
+          encrypted_file=".github/apk/release.jks.enc"
+          signing_dir="$RUNNER_TEMP/yacd-signing"
+          key_file="$signing_dir/release.jks"
+
+          mkdir -p "$signing_dir" .github/apk
+
+          if [ -f "$encrypted_file" ]; then
+            echo "解密 yacd 分支已有签名"
+
+            openssl enc -d -aes-256-cbc \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$encrypted_file" \
+              -out "$key_file" \
+              -pass env:APK_SIGNING_PASSWORD
+          else
+            echo "首次运行，生成签名"
+
+            keytool -genkeypair \
+              -noprompt \
+              -keystore "$key_file" \
+              -storetype JKS \
+              -alias release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Yacd-meta, OU=Android, O=Personal, C=CN" \
+              -storepass:env APK_SIGNING_PASSWORD \
+              -keypass:env APK_SIGNING_PASSWORD
+
+            openssl enc -aes-256-cbc \
+              -salt \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$key_file" \
+              -out "$encrypted_file" \
+              -pass env:APK_SIGNING_PASSWORD
+
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add -f "$encrypted_file"
+            git commit -m "chore: save encrypted yacd signing key"
+            git push origin "HEAD:yacd"
+          fi
+
+          keytool -list \
+            -keystore "$key_file" \
+            -alias release \
+            -storepass:env APK_SIGNING_PASSWORD \
+            >/dev/null
+
+          echo "APK_KEYSTORE_PATH=$key_file" >> "$GITHUB_ENV"
+
+      - name: Build unsigned release APK
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Align and sign APK
+        id: sign
+        env:
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unsigned="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          aligned="$RUNNER_TEMP/yacd-aligned.apk"
+          signed="$RUNNER_TEMP/yacd-meta-arm64-v8a.apk"
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+
+          if [ ! -f "$unsigned" ]; then
+            echo "::error::找不到未签名 APK：$unsigned"
+            find android/app/build/outputs -type f -print
+            exit 1
+          fi
+
+          "$build_tools/zipalign" \
+            -f -v 4 "$unsigned" "$aligned"
+
+          "$build_tools/apksigner" sign \
+            --ks "$APK_KEYSTORE_PATH" \
+            --ks-key-alias release \
+            --ks-pass env:APK_SIGNING_PASSWORD \
+            --key-pass env:APK_SIGNING_PASSWORD \
+            --out "$signed" \
+            "$aligned"
+
+          "$build_tools/apksigner" verify --verbose "$signed"
+
+          echo "apk_path=$signed" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: latest-yacd
+          name: Yacd-meta ${{ needs.check-upstream.outputs.upstream_version }} Android
+          body: |
+            Yacd-meta Android APK
+
+            UPSTREAM_KEY: ${{ needs.check-upstream.outputs.upstream_key }}
+
+            上游项目：
+            https://github.com/MetaCubeX/Yacd-meta
+
+            网页资源提交：
+            https://github.com/MetaCubeX/Yacd-meta/commit/${{ needs.check-upstream.outputs.pages_sha }}
+
+            Android versionName：${{ needs.check-upstream.outputs.upstream_version }}
+            原生库 ABI：arm64-v8a
+            图标来源：yacd 分支 resources/icon.png
+
+            下载下方 APK 直接安装，无需解压。
+          files: ${{ steps.sign.outputs.apk_path }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          prerelease: false
+          draft: false
+          make_latest: true
